@@ -130,6 +130,9 @@ static uint8_t s_disp_uart4_rx_byte = 0;
 static uint8_t s_lora_uart5_rx_byte = 0;
 volatile uint8_t g_demo_mode_active = 0;
 
+// Print which reset flags are set (pin, power-on, software, watchdog,
+// low-power) and then clear them, so the next boot reports only its own cause.
+// An IWDG reset here means the main loop stalled for ~4 s.
 static void PrintResetCause(void)
 {
   uint8_t pin_reset = (__HAL_RCC_GET_FLAG(RCC_FLAG_PINRST) != RESET) ? 1u : 0u;
@@ -160,6 +163,7 @@ static void PrintResetCause(void)
   __HAL_RCC_CLEAR_RESET_FLAGS();
 }
 
+// Clamp value to [min_value, max_value].
 static int clamp_manual_output(int value, int min_value, int max_value)
 {
   if (value < min_value) return min_value;
@@ -167,6 +171,8 @@ static int clamp_manual_output(int value, int min_value, int max_value)
   return value;
 }
 
+// Slew limiter: move current_value toward target_value by at most max_step.
+// Used to soften joystick changes (12%/command drive, 10%/command turn).
 static int step_toward_manual_output(int current_value, int target_value, int max_step)
 {
   if (target_value > current_value + max_step) return current_value + max_step;
@@ -182,6 +188,10 @@ static uint32_t s_console_uart2_error_resets = 0;
 static uint32_t s_last_console_uart2_recovery_log_ms = 0;
 static uint32_t s_last_uart_error_log_ms = 0;
 
+// Poll the USB console (USART2, polled rather than interrupt-driven): clear
+// any overrun/framing/noise/parity error, then feed every waiting byte to
+// Console_RxByte(). During the boot window, 'S' bypasses the SB ESP32 startup
+// check and 'T' opens the test menu. Returns 1 if the test menu was asked for.
 static uint8_t PollConsoleUart2(RobotSM_t *sm, uint8_t boot_window)
 {
   uint8_t test_menu_requested = 0;
@@ -228,6 +238,17 @@ static uint8_t PollConsoleUart2(RobotSM_t *sm, uint8_t boot_window)
   return test_menu_requested;
 }
 
+// Act on a manual or spreader-test command parsed from LoRa.
+// - Drive commands (FORWARD/BACK/LEFT/RIGHT/STOP/DRIVE) request MANUAL state
+//   and write the Sabertooth speeds straight away. Fixed buttons use preset
+//   speeds; DRIVE slew-limits the joystick and mixes
+//   M1 = drive + 0.4*turn, M2 = drive - 0.4*turn. The write happens before the
+//   state machine processes the MANUAL request; in PAUSE or ESTOP the state's
+//   own update stops the motors again on the next control tick.
+// - Spreader commands are forwarded to the SB ESP32 over UART4 and answered
+//   with their own ACK (ACK:TEST_SALT:<p>, ACK:AGITATOR:ON, ...); they do not
+//   change state or motors.
+// Every handled command refreshes the 750 ms manual hold timer.
 static void HandleLoRaManualCommand(LoRA_ManualCommand_t cmd)
 {
   int m1_speed = 0;
@@ -421,6 +442,11 @@ static void HandleLoRaManualCommand(LoRA_ManualCommand_t cmd)
   }
 }
 
+// Fallback parser for a JSON frame like {"cmd":"forward"} (case-insensitive
+// value). Used only when uart_lora.c matched nothing in the latest raw frame.
+// Fills *out_manual_cmd for FORWARD/BACK/BACKWARD/LEFT/RIGHT/STOP, or sets
+// *out_is_state and *out_state for AUTO/MANUAL/PAUSE/ESTOP. Returns 1 on a
+// match.
 static uint8_t ParseLoRaJsonCmdInMain(const char *frame,
                                       LoRA_ManualCommand_t *out_manual_cmd,
                                       uint8_t *out_state,
@@ -572,6 +598,8 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
     }
   }
 
+// EXTI interrupt for the blue user button B1 (PA0), used as the ESTOP button.
+// Only sets a flag; the main loop turns it into an ESTOP request.
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 {
     if (GPIO_Pin == B1_Pin)   // CubeMX-defined user button pin
@@ -580,6 +608,9 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
     }
 }
 
+// Flush and re-initialise USART1-3, disable the USART2 interrupt and restart
+// the GPS driver. Not called: its only call site in main() is commented out
+// because it initialised the UARTs twice.
 void UART_Flush_All(void)
 {
     __HAL_UART_FLUSH_DRREGISTER(&huart1);

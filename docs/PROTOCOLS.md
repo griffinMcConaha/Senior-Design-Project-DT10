@@ -36,8 +36,16 @@ radio. On the other side of the radio a base station ESP32 passes them to the
     processes the joined text when the `E:` chunk arrives.
   - `<seq>` should go up by one per frame. A gap is counted and drops any
     half-built chunked message.
-- After unwrapping, commands are matched **case-insensitively**, with
-  surrounding spaces trimmed. A leading `CMD:` is allowed and ignored.
+- **First-byte filter.** A line whose first byte is not `{` or one of
+  `C S A M P E W D F B L R J T` (any case) is dropped up to the next newline.
+  A line starting with `C` must start with `CMD:`. The filter only looks at
+  the first byte of the whole line, so a line wrapped in `S:<seq>:` always
+  passes it. In practice this means bare `X` (short RESET) and bare
+  `VIBRATION ON`/`OFF` are dropped unless wrapped; `RESET` and
+  `TEST VIBRATION ON` work either way.
+- After unwrapping, state and manual commands are matched
+  **case-insensitively**, with surrounding spaces trimmed. A leading `CMD:` is
+  allowed and ignored. Waypoint commands are matched exactly (upper case).
 - For state commands, anything after a comma is ignored (`AUTO,SALT:20` is
   treated as `AUTO`).
 - A JSON object containing a `"cmd"` field is also accepted as a fallback
@@ -100,16 +108,34 @@ waypoints)
 | `DEMOON` | `ACK:DEMOON` |
 | `DEMOOFF` | `ACK:DEMOOFF` |
 
+> **Not reachable over the radio in this version.** `uart_lora.c` has two
+> command parsers. The one the radio uses (`lora_process_rx_byte()`) does not
+> know `DEMOON`/`DEMOOFF`; they are only handled by
+> `lora_accept_command_text()`, which is reached only through
+> `LoRA_InjectCommandText()`, and nothing calls that. A `DEMOON` line from the
+> radio is counted as invalid and gets no ACK, so demo mode cannot be turned
+> on in this build without a code change.
+
 **Waypoint upload**
 
 A mission is uploaded in three steps: clear, add points, then load.
 
 | Command | Meaning | ACK |
 | --- | --- | --- |
-| `WPCLEAR` (or `WC`) | Clear the staging buffer, the current mission and the flash checkpoint | `ACK:WPCLEAR` |
-| `WP:<idx>:<lat>,<lon>,<salt>,<brine>` (or `W:`) | Put one waypoint at index `<idx>` | `ACK:WP:<idx>` |
-| `WPB:<start>:<lat>,<lon>,<salt>,<brine>[;<lat>,<lon>,<salt>,<brine>...]` (or `WB:`) | Put several consecutive waypoints starting at `<start>` | `ACK:WPB:<start>:<count>` |
-| `WPLOAD:<n>` (or `WL:`) | Load the staged waypoints into the state machine | `ACK:WPLOAD:<n>` |
+| `WPCLEAR` | Clear the staging buffer, the current mission and the flash checkpoint | `ACK:WPCLEAR` |
+| `WP:<idx>:<lat>,<lon>,<salt>,<brine>` | Put one waypoint at index `<idx>` | `ACK:WP:<idx>` |
+| `WPLOAD:<n>` | Load the staged waypoints into the state machine | `ACK:WPLOAD:<n>` |
+
+> **Batches and aliases are not handled on the radio path.** The second parser
+> (`lora_accept_command_text()`, unreachable as described under Demo mode)
+> also accepts `WPB:<start>:<lat>,<lon>,<salt>,<brine>[;...]` batches
+> (ACK `ACK:WPB:<start>:<count>`) and the short aliases `WC`, `W:`, `WB:`,
+> `WL:`. The line parser the radio uses accepts only the three commands in the
+> table. The robot-lora-server's upload (`lora_bridge.js`) always sends
+> `WPB:` batches (or `WB:` with `LORA_WP_USE_SHORT_ALIASES=1`) and waits for
+> `ACK:WPB`, so with the firmware in this repository a server upload would
+> time out at the first batch. Either the gateway/base station rewrote the
+> lines, or the robot ran a different build; check before relying on it.
 
 - `<lat>`, `<lon>` are decimal degrees. `<salt>`, `<brine>` are integer
   percentages (clamped to 0..100) to spread while heading to that waypoint.
@@ -122,7 +148,8 @@ A mission is uploaded in three steps: clear, add points, then load.
 
   ```
   WPCLEAR
-  WPB:0:41.075123,-81.511456,40,60;41.075180,-81.511400,40,60
+  WP:0:41.075123,-81.511456,40,60
+  WP:1:41.075180,-81.511400,40,60
   WP:2:41.075240,-81.511350,0,0
   WPLOAD:3
   AUTO

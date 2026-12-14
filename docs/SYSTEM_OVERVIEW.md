@@ -53,9 +53,12 @@ Three more pieces of the full system are **not** in these three repositories:
    coverage path (or an A* goal path) inside the boundary, reduced to at most
    120 waypoints.
 3. **Server pushes waypoints over LoRa.** The server sends a sequence of short
-   text lines through the base station: `WPCLEAR`, then `WP:` (or batched `WPB:`)
-   lines, then `WPLOAD:<n>`. The STM32 answers each with an `ACK:` line and
-   loads the waypoints into its state machine. Mission progress is
+   text lines through the base station: `WPCLEAR`, then batched `WPB:` lines,
+   then `WPLOAD:<n>`. (The STM32's radio parser in this repository only
+   accepts single `WP:` lines; see the note in
+   [PROTOCOLS.md](PROTOCOLS.md#12-commands-gateway--stm32).) The STM32 answers
+   each line it accepts with an `ACK:` line and loads the waypoints into its
+   state machine. Mission progress is
    checkpointed to on-chip flash when the robot changes state.
 4. **Operator starts the mission.** `POST /api/mission/start` sends `AUTO`. The
    STM32 drives toward each waypoint using GPS position and fused heading, and

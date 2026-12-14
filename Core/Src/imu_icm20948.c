@@ -6,6 +6,13 @@
  *  - Uses I2C1 via HAL with short timeouts to avoid long stalls on bus errors.
  *  - Calibration averages samples while the board is stationary.
  *  - Magnetometer support requires IMU_USE_MAG and a board with AK09916.
+ *  - I2C1 is wired to PB8 (SCL) / PB9 (SDA) in stm32f4xx_hal_msp.c.
+ *  - Register access is banked: REG_BANK_SEL picks bank 0-3. Most reads go
+ *    through bank 0; the AK09916 pass-through (SLV0/SLV4) lives in bank 3 and
+ *    gyro/accel config in bank 2. Helpers switch back to bank 0 when done.
+ *  - Health: this driver only reports ok/not-ok per read. main.c debounces
+ *    that into imu_ok and calls IMU_CheckAndRecover() about once a second;
+ *    SystemHealth is updated from there, not from here.
  */
 
 
@@ -115,12 +122,16 @@ static float s_mag_bias[3]  = {0};
 // ======================================================
 // Private helpers
 // ======================================================
+// Select ICM-20948 register bank 0-3. REG_BANK_SEL holds the bank in bits 5:4,
+// hence the shift. Every helper below assumes bank 0 unless it selects otherwise.
 static HAL_StatusTypeDef ICM20948_SelectBank(uint8_t bank)
 {
     uint8_t value = (uint8_t)(bank << 4);
     return HAL_I2C_Mem_Write(s_hi2c, ICM20948_ADDR, REG_BANK_SEL, 1, &value, 1, I2C_TIMEOUT_MS);
 }
 
+// Print one I2C failure with the HAL ErrorCode flags decoded. Throttled to one
+// line per 200 ms so a dead bus does not flood the console.
 static void IMU_LogI2CFailure(const char *op, HAL_StatusTypeDef status)
 {
     if (s_hi2c == NULL) {
@@ -154,6 +165,16 @@ static void IMU_LogI2CFailure(const char *op, HAL_StatusTypeDef status)
     printf("\r\n");
 }
 
+// De-init and re-init the I2C peripheral to clear a stuck HAL state. If
+// HAL_I2C_Init fails, falls back to a manual bus unlock (clock SCL until the
+// slave releases SDA, then send a STOP) before trying HAL_I2C_Init again.
+//
+// WARNING: the GPIO fallback below drives GPIOB pins 6 and 7, but this board's
+// I2C1 is on PB8/PB9 (see HAL_I2C_MspInit). PB6/PB7 are USART1 TX/RX, which
+// talks to the Sabertooth motor driver, and HAL_GPIO_DeInit at the end leaves
+// them unconfigured. This path only runs when HAL_I2C_Init itself fails, but
+// if it does, the motor UART may stop working until reset. Check the pins
+// before relying on it.
 static HAL_StatusTypeDef IMU_ReinitializeI2C(const char *reason)
 {
     if (s_hi2c == NULL) {
@@ -180,6 +201,7 @@ static HAL_StatusTypeDef IMU_ReinitializeI2C(const char *reason)
         // Last resort: attempt GPIO-based bus unlock if available
         printf(ANSI_RED "[IMU][I2C] ALERT: Standard reinit failed, attempting GPIO bus unlock\r\n" ANSI_RESET);
         
+        // NOTE: see the WARNING above; this board's I2C1 is PB8/PB9, not PB6/PB7.
         // Hardware-specific: STM32F4 I2C1 uses PB6 (SCL), PB7 (SDA)
         // More aggressive recovery: check SDA first, then clock SCL
         GPIO_InitTypeDef GPIO_InitStruct = {0};
@@ -260,6 +282,8 @@ static HAL_StatusTypeDef IMU_ReinitializeI2C(const char *reason)
     return st;
 }
 
+// Read len bytes starting at a bank 0 register. Selects bank 0 first and logs
+// (throttled) on failure.
 static HAL_StatusTypeDef IMU_I2C_Read(uint8_t reg, uint8_t *buf, uint16_t len)
 {
     HAL_StatusTypeDef st = ICM20948_SelectBank(0);
@@ -274,6 +298,8 @@ static HAL_StatusTypeDef IMU_I2C_Read(uint8_t reg, uint8_t *buf, uint16_t len)
     return st;
 }
 
+// Write one byte to a register in the currently selected bank (no bank
+// switch, so callers must already be in the right bank, normally 0).
 static HAL_StatusTypeDef IMU_I2C_Write(uint8_t reg, uint8_t data)
 {
     return HAL_I2C_Mem_Write(s_hi2c, ICM20948_ADDR, reg, 1, &data, 1, I2C_TIMEOUT_MS);
@@ -330,6 +356,9 @@ static void IMU_DiagnosticBusScan(void)
     }
 }
 
+// Find the ICM-20948 by reading WHO_AM_I (expects 0xEA) at 0x69, then 0x68,
+// with a few attempts each. On success s_imu_addr is set to the address that
+// answered. The address depends on the AD0 pin of the breakout.
 static HAL_StatusTypeDef IMU_ProbeAndSelectAddress(void)
 {
     // Use a WHO_AM_I register read instead of HAL_I2C_IsDeviceReady.
@@ -399,6 +428,9 @@ uint8_t IMU_GetAddress(void)
 }
 
 #if IMU_USE_MAG
+// Write one byte to an AK09916 magnetometer register through the ICM-20948's
+// auxiliary I2C master, using slave 4 as a one-shot transaction (SLV4_CTRL
+// bit 7 starts it). Blocks ~10 ms for the transfer, then returns to bank 0.
 static HAL_StatusTypeDef AK09916_Write(uint8_t reg, uint8_t value)
 {
     HAL_StatusTypeDef status;
@@ -438,6 +470,8 @@ out:
     return status;
 }
 
+// Temperature is read every IMU_Read() and reported in IMU_Status_t; it is
+// for diagnostics only.
 // Read temperature sensor
 static HAL_StatusTypeDef ICM20948_ReadTemp(float *temp_c)
 {
@@ -468,6 +502,11 @@ static HAL_StatusTypeDef ICM20948_ReadTemp(float *temp_c)
     return HAL_OK;
 }
 
+// Bring up the AK09916 magnetometer behind the ICM-20948: enable the
+// auxiliary I2C master, set its clock, reset the AK09916, start continuous
+// measurement, then program slave 0 to copy 8 bytes (ST1, X/Y/Z, then up to
+// ST2's neighbour) into EXT_SLV_SENS_DATA_00.. every sample. Any failure prints
+// a message and returns; the mag values then stay at zero.
 static void AK09916_Init(void)
 {
     uint8_t data;
@@ -511,8 +550,11 @@ static void AK09916_Init(void)
     HAL_Delay(50);
     printf(ANSI_GREEN "[MAG] Magnetometer reset successful\r\n" ANSI_RESET);
 
-    // Set continuous mode 100 Hz (CNTL2: 0x08 = mode 1, 10Hz; 0x09 = mode 2, 100Hz)
-    // Using 0x09 for 100 Hz continuous measurement
+    // Set continuous measurement mode via CNTL2.
+    // NOTE: the AK09916 datasheet lists 0x02 = 10 Hz, 0x04 = 20 Hz,
+    // 0x06 = 50 Hz and 0x08 = 100 Hz continuous modes. 0x09 is not one of
+    // the listed values, so the actual rate is unclear; check this before
+    // relying on magnetometer data. (Left unchanged in a docs-only pass.)
     status = AK09916_Write(AK09916_CNTL2, 0x09);
     if (status != HAL_OK) {
         printf(ANSI_RED "[MAG] Failed to set continuous mode (error: %d)\r\n" ANSI_RESET, status);
@@ -529,6 +571,12 @@ static void AK09916_Init(void)
         return;
     }
     
+    // NOTE: I2C_SLV0_ADDR takes bit 7 = read flag and bits 6:0 = the 7-bit
+    // slave address, so a read from the AK09916 (0x0C) is normally 0x8C.
+    // 0x19 here selects address 0x19 in write mode instead, so the auto-read
+    // may never return real mag data. Magnetometer output is only printed in
+    // diagnostics; heading and navigation do not use it. Verify on hardware
+    // before relying on the mag values.
     uint8_t addr = 0x19; // (0x0C<<1 | 1) - AK09916 read address
     status = HAL_I2C_Mem_Write(s_hi2c, ICM20948_ADDR, I2C_SLV0_ADDR, 1, &addr, 1, I2C_TIMEOUT_MS);
     if (status != HAL_OK) {
@@ -554,6 +602,9 @@ static void AK09916_Init(void)
     printf(ANSI_GREEN "[MAG] AK09916 initialization complete (auto-read via SLV0)\r\n" ANSI_RESET);
 }
 
+// Read the 8 bytes slave 0 copied from the AK09916 (ST1, HXL..HZH, then one
+// more) and return raw X/Y/Z counts. Bias and MAG_SCALE are applied in
+// IMU_Read().
 static HAL_StatusTypeDef ICM20948_ReadMag(float *mx, float *my, float *mz)
 {
     uint8_t raw[8];
@@ -584,6 +635,9 @@ static HAL_StatusTypeDef ICM20948_ReadMag(float *mx, float *my, float *mz)
 }
 #endif
 
+// Burst-read 14 bytes from ACCEL_XOUT_H: accel X/Y/Z (bytes 0-5), temperature
+// (bytes 6-7, skipped here; read separately) and gyro X/Y/Z (bytes 8-13).
+// Values are big-endian signed counts; scaling happens in IMU_Read().
 static HAL_StatusTypeDef ICM20948_ReadAccelGyro(float *ax, float *ay, float *az,
                                                float *gx, float *gy, float *gz)
 {
@@ -634,6 +688,12 @@ static HAL_StatusTypeDef ICM20948_ReadAccelGyro_Retry(float *ax, float *ay, floa
 // ======================================================
 // Public API
 // ======================================================
+// Initialise the IMU on the given I2C handle: scan the bus, probe the
+// address, reset and wake the chip, write the gyro and accel config in bank 2
+// (see the NOTEs there on full-scale range), and start the magnetometer if
+// IMU_USE_MAG. Sets s_init_ok on success. Clears the calibrated flag; the
+// stored biases are kept.
+// Blocking (tens to hundreds of ms); called at boot and by recovery.
 void IMU_Init(I2C_HandleTypeDef *hi2c)
 {
     HAL_StatusTypeDef status;
@@ -721,6 +781,12 @@ void IMU_Init(I2C_HandleTypeDef *hi2c)
 
     // Gyro config (reg 0x01): ±250 dps + digital low-pass filter
     {
+        // NOTE: in GYRO_CONFIG_1, bit 0 is GYRO_FCHOICE, bits 2:1 are GYRO_FS_SEL
+        // and bits 5:3 are GYRO_DLPFCFG (ICM-20948 datasheet). Read that way, 0x03
+        // is FS_SEL=1 (+/-500 dps) with DLPF on, config 0, which does not match the
+        // +/-250 dps that GYRO_SCALE (131 LSB per deg/s) assumes. If so, gyro rates
+        // and the gyro yaw in heading_fusion.c come out 2x. Verify before relying on
+        // absolute rates. (Left unchanged in a docs-only pass.)
         uint8_t data = 0x03;  // GYRO_FS_SEL=0 (±250dps), GYRO_DLPF=3 (10Hz LPF)
         status = HAL_I2C_Mem_Write(s_hi2c, ICM20948_ADDR, 0x01, 1, &data, 1, I2C_TIMEOUT_MS);
         if (status != HAL_OK) {
@@ -732,6 +798,11 @@ void IMU_Init(I2C_HandleTypeDef *hi2c)
 
     // Accel config (reg 0x14): ±2g + digital low-pass filter
     {
+        // NOTE: ACCEL_CONFIG uses the same layout (bit 0 FCHOICE, bits 2:1 FS_SEL,
+        // bits 5:3 DLPFCFG). 0x13 reads as FS_SEL=1 (+/-4 g), DLPF config 2, while
+        // ACC_SCALE assumes +/-2 g. Z still reads about 1 g at rest because
+        // IMU_Calibrate() folds the difference into the Z bias, but X/Y would come
+        // out 2x. Verify before relying on them.
         uint8_t data = 0x13;  // ACCEL_FS_SEL=0 (±2g), ACCEL_DLPF=3 (10Hz LPF)
         status = HAL_I2C_Mem_Write(s_hi2c, ICM20948_ADDR, 0x14, 1, &data, 1, I2C_TIMEOUT_MS);
         if (status != HAL_OK) {
@@ -777,6 +848,10 @@ void IMU_Init(I2C_HandleTypeDef *hi2c)
            IMU_USE_MAG ? " + mag" : "");
 }
 
+// Read one sample (accel, gyro, temperature, and mag if enabled), subtract the
+// calibration biases and return scaled values: g, rad/s, deg C and uT.
+// out.ok = 0 if the device is not initialised or the read failed. Called from
+// main.c's 50 Hz tick. Blocking I2C (a few ms; longer when retrying).
 IMU_Status_t IMU_Read(void)
 {
     IMU_Status_t out;
@@ -860,6 +935,11 @@ IMU_Status_t IMU_Read(void)
     return out;
 }
 
+// Average `samples` readings (default 500, every `delay_ms`, default 5 ms)
+// while the robot sits still and flat, and store them as biases. The Z accel
+// bias has 1 g (16384 counts at +/-2 g) taken off so gravity is kept. Stops
+// after 10 s, kicks the watchdog every sample, and does not reject failed
+// reads, so a bad bus during calibration gives bad biases.
 void IMU_Calibrate(uint16_t samples, uint16_t delay_ms)
 {
     if (samples == 0) samples = 500;
@@ -940,16 +1020,19 @@ void IMU_Calibrate(uint16_t samples, uint16_t delay_ms)
 #endif
 }
 
+// 1 once IMU_Calibrate() has run since the last IMU_Init().
 uint8_t IMU_IsCalibrated(void)
 {
     return s_calibrated;
 }
 
+// 1 if the most recent IMU_Read() succeeded.
 uint8_t IMU_LastOk(void)
 {
     return s_last_ok;
 }
 
+// Set PWR_MGMT_1 bit 7 (DEVICE_RESET) and wait 100 ms. IMU_Init() is needed afterwards.
 void IMU_SoftReset(void)
 {
     (void)IMU_I2C_Write(PWR_MGMT_1, 0x80);
@@ -957,6 +1040,8 @@ void IMU_SoftReset(void)
     printf("IMU soft-reset issued.\r\n");
 }
 
+// Re-read WHO_AM_I and clear the last-ok flag if it is unreadable or not
+// 0xEA. Lets the recovery logic notice a sensor that dropped off the bus.
 void IMU_RuntimeCheckWHOAMI(void)
 {
     uint8_t who = 0;
@@ -974,13 +1059,23 @@ void IMU_RuntimeCheckWHOAMI(void)
     }
 }
 
+// 1 if the last IMU_Init() completed successfully.
 uint8_t IMU_GetInitStatus(void)
 {
     return s_init_ok;
 }
 
 // Periodic recovery check: call from main loop (~1Hz)
-// If IMU isn't responding, attempt multi-stage recovery with exponential backoff
+// If IMU isn't responding, attempt multi-stage recovery with growing waits.
+// Stages, each tried a couple of times before moving on:
+//   1. soft reset + IMU_Init
+//   2. full I2C peripheral reinit + IMU_Init at the default address
+//   3. IMU_Init at 0x68, then 0x69
+//   4. I2C reinit including the GPIO bus unlock (see WARNING on
+//      IMU_ReinitializeI2C), then IMU_Init
+// After stage 4 fails it logs wiring hints and starts over from IDLE on the
+// next call. Each attempt blocks for HAL delays plus IMU_Init.
+// Returns 1 when the IMU is (or becomes) healthy, else 0.
 uint8_t IMU_CheckAndRecover(void)
 {
     if (!s_hi2c) {

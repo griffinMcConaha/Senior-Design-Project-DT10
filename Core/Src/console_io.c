@@ -233,6 +233,7 @@ static void Console_ForceAllOutputsOff(const char *reason)
     }
 }
 
+// Called at boot: switch every spreader output (agitator, thrower, relay, vibration) off.
 void Console_SendSafeState(void)
 {
     Console_ForceAllOutputsOff("startup");
@@ -552,6 +553,7 @@ static inline void Console_EchoChar(uint8_t ch)
     }
 }
 
+// Echo a string to the console one character at a time (see Console_EchoChar).
 static inline void Console_EchoString(const char *text)
 {
     if (!text) return;
@@ -998,6 +1000,8 @@ void Console_ShowTestMenu(void)
     printf(ANSI_YELLOW "\r\n======================================" ANSI_RESET "\r\n");
 }
 
+// Register main.c's g_test_mode flag so the console can set it when the test
+// menu is opened (and clear it on EXIT). The flag is cleared here.
 void Console_SetTestModeFlag(volatile uint8_t *flag)
 {
     s_test_mode_flag = flag;

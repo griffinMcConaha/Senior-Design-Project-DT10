@@ -123,6 +123,10 @@ loaded waypoints, but instead of steering by GPS position it turns to the
 heading between consecutive waypoints and drives each leg for a time computed
 from its length (dead reckoning on the IMU heading).
 
+In this version the radio command parser does not recognise `DEMOON`/`DEMOOFF`
+(see the note in [docs/PROTOCOLS.md](docs/PROTOCOLS.md)), so demo mode cannot be
+switched on over LoRa without a code change.
+
 ### PAUSE, ERROR, ESTOP
 
 Motors stopped. ESTOP stays latched until reset.

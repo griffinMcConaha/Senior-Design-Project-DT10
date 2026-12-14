@@ -57,6 +57,9 @@ void SystemHealth_Init(void)
 // EMERGENCY STOP FUNCTIONS
 // ============================================================================
 
+// Latch the health-level ESTOP flag and stop every Sabertooth channel at once.
+// While the flag is set, SystemHealth_SafetyCheck() keeps requesting ESTOP.
+// A second call while latched does nothing.
 void SystemHealth_TriggerEmergencyStop(const char *reason)
 {
     if (health_state.emergency_stop_active)
@@ -74,6 +77,8 @@ void SystemHealth_TriggerEmergencyStop(const char *reason)
     printf("[HEALTH] Motors disabled, drivetrain stopped" ANSI_RESET "\r\n");
 }
 
+// Clear the health-level ESTOP flag (RESET command path). IMU and GPS health
+// are not required, so this always succeeds and returns 1.
 uint8_t SystemHealth_ResetEmergencyStop(void)
 {
     if (!health_state.emergency_stop_active)
@@ -93,6 +98,7 @@ uint8_t SystemHealth_ResetEmergencyStop(void)
     return 1;
 }
 
+// 1 while the health-level ESTOP flag is latched.
 uint8_t SystemHealth_IsEmergencyStopActive(void)
 {
     return health_state.emergency_stop_active;
@@ -102,6 +108,10 @@ uint8_t SystemHealth_IsEmergencyStopActive(void)
 // SENSOR HEALTH TRACKING
 // ============================================================================
 
+// Record a sensor's health and log changes. Logging is throttled (5 s per
+// sensor, 30 s for GPS flapping between bad states) so a weak GPS signal does
+// not flood the console. Status is informational: it drives LEDs and reports,
+// not state changes.
 void SystemHealth_SetSensorStatus(SensorName_t sensor, SensorHealth_t status)
 {
     if (sensor >= SENSOR_COUNT)
@@ -168,6 +178,7 @@ void SystemHealth_SetSensorStatus(SensorName_t sensor, SensorHealth_t status)
     }
 }
 
+// Current health of one sensor (SENSOR_INVALID for an out-of-range index).
 SensorHealth_t SystemHealth_GetSensorStatus(SensorName_t sensor)
 {
     if (sensor >= SENSOR_COUNT)
@@ -180,11 +191,13 @@ SensorHealth_t SystemHealth_GetSensorStatus(SensorName_t sensor)
 // SYSTEM STATE QUERY
 // ============================================================================
 
+// Direct pointer to the health record (for diagnostics; do not free).
 SystemHealthState_t* SystemHealth_GetState(void)
 {
     return &health_state;
 }
 
+// Print the ESTOP flag, error count, uptime and every sensor's status.
 void SystemHealth_PrintReport(void)
 {
     printf("\r\n");
@@ -209,7 +222,9 @@ void SystemHealth_PrintReport(void)
 // ============================================================================
 
 // Safety priority check: determines if a state change is needed based on
-// hard safety inputs. Sensor degradation is now warning-only so commanded
+// hard safety inputs. Called once per control tick from main.c.
+// Returns 1 and sets *out_request_state = STATE_ESTOP when the ESTOP button
+// was pressed or the ESTOP flag is still latched; otherwise returns 0. Sensor degradation is now warning-only so commanded
 // movement from the app/LoRa path is not blocked indoors.
 uint8_t SystemHealth_SafetyCheck(const SystemHealthInputs_t *in,
                                  RobotState_t current,
@@ -236,6 +251,8 @@ uint8_t SystemHealth_SafetyCheck(const SystemHealthInputs_t *in,
     return 0;
 }
 
+// Set the Discovery board LEDs on GPIOD from the robot state and sensor health.
+// Called every control tick. LD6 (blue) is not used here.
 void SystemHealth_UpdateLeds(RobotState_t state, uint8_t imu_ok, uint8_t gps_fix)
 {
     // Clear LEDs

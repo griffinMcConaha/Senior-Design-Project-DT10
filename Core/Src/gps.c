@@ -5,6 +5,18 @@
 #include <string.h>
 #include <stdlib.h>
 
+/* GPS driver for the Adafruit Ultimate GPS (MTK3339) on USART3 (PD8 TX,
+ * PD9 RX). Bytes arrive one at a time through the UART RX interrupt and are
+ * assembled into NMEA lines; RMC, GGA and GSA sentences are parsed inside the
+ * interrupt. GPS_Tick() (main loop) handles staleness, health status and the
+ * baud-rate scan used when the receiver is not at the expected speed.
+ *
+ * Known limitation: the sentence parsers split fields with strtok(), which
+ * merges empty fields (",,"). When the receiver leaves fields blank (no fix,
+ * no course over ground) the later fields shift position, so values parsed
+ * from a sentence without a fix can be wrong. has_fix guards most uses.
+ */
+
 // GPS line buffer size (NMEA sentence max ~128 chars)
 #ifndef GPS_LINE_MAX
 #define GPS_LINE_MAX 128
@@ -19,12 +31,15 @@
 #define GPS_AUTO_BAUD_ENABLED 1
 #endif
 
+// Auto-baud tuning: scan to the next baud after this long with no NMEA ...
 #define GPS_NMEA_SILENT_SWITCH_MS 3500u
+// ... but never switch more often than this ...
 #define GPS_BAUD_SWITCH_COOLDOWN_MS 4000u
+// ... and treat the UART as active if any byte arrived this recently.
 #define GPS_UART_ACTIVE_MS 1200u
 #define GPS_RECOVERY_LOG_THROTTLE_MS 10000u
 #define GPS_AUTO_BAUD_LOG_THROTTLE_MS 15000u
-#define GPS_AUTO_BAUD_LOCK_MIN_LINES 3u
+#define GPS_AUTO_BAUD_LOCK_MIN_LINES 3u   // NMEA lines needed before the baud is "locked"
 #define GPS_TX_TIMEOUT_MS 200u
 #define GPS_BOOT_CONFIG_DELAY_MS 250u
 
@@ -48,6 +63,7 @@ static volatile uint8_t s_gsa_fix_valid = 0;
 static volatile uint32_t s_nmea_line_count = 0;
 static volatile uint32_t s_nmea_unknown_count = 0;
 
+// Bauds tried by the auto-baud scan, in order. 9600 is the module's default.
 static const uint32_t s_gps_baud_table[] = {9600u, 38400u, 57600u, 115200u};
 static uint8_t s_gps_baud_index = 0;
 static volatile uint8_t s_auto_baud_runtime_enabled = GPS_AUTO_BAUD_ENABLED ? 1u : 0u;
@@ -55,6 +71,7 @@ static volatile uint8_t s_auto_baud_locked = 0u;
 static uint32_t s_last_recovery_log_ms = 0;
 static uint32_t s_last_auto_baud_log_ms = 0;
 
+// printf() at most once per throttle_ms, tracked through *last_log_ms.
 static void GPS_LogThrottled(uint32_t *last_log_ms, uint32_t throttle_ms, const char *fmt, ...)
 {
     if (!last_log_ms || !fmt) {
@@ -74,6 +91,9 @@ static void GPS_LogThrottled(uint32_t *last_log_ms, uint32_t throttle_ms, const 
     va_end(args);
 }
 
+// Recompute s_gps.has_fix. A fix is reported when any of RMC (status A),
+// GGA (quality > 0) or GSA (2D/3D) says so, or, as a fallback, when there is
+// a non-zero position with at least 3 satellites and HDOP <= 6.5.
 static void GPS_UpdateFixState(void)
 {
     uint8_t explicit_fix = (s_rmc_fix_valid || s_gga_fix_valid || s_gsa_fix_valid) ? 1u : 0u;
@@ -89,6 +109,7 @@ static void GPS_UpdateFixState(void)
     s_gps.has_fix = (explicit_fix || coordinate_fix) ? 1u : 0u;
 }
 
+// Send one PMTK command string (blocking, 200 ms timeout, result ignored).
 static void GPS_SendCommand(const char *cmd)
 {
     if (!s_huart || !cmd || !*cmd) {
@@ -98,6 +119,9 @@ static void GPS_SendCommand(const char *cmd)
     (void)HAL_UART_Transmit(s_huart, (uint8_t *)cmd, (uint16_t)strlen(cmd), GPS_TX_TIMEOUT_MS);
 }
 
+// Configure the receiver's output at boot (blocks for about 370 ms).
+// Sent at whatever baud USART3 is using; if the module is at another baud
+// the commands are lost and the receiver keeps its own settings.
 static void GPS_SendStartupConfig(void)
 {
     if (!s_huart) {
@@ -108,13 +132,15 @@ static void GPS_SendStartupConfig(void)
 
     // Adafruit Ultimate GPS uses the MTK/PMTK command set.
     // Keep the stream small and stable for this parser: RMC + GGA + GSA at 1 Hz.
-    GPS_SendCommand("$PMTK220,1000*1F\r\n");
+    GPS_SendCommand("$PMTK220,1000*1F\r\n");          // Position update every 1000 ms (1 Hz)
     HAL_Delay(60);
+    // Sentence enables in the order GLL,RMC,VTG,GGA,GSA,GSV,...: RMC+GGA+GSA only
     GPS_SendCommand("$PMTK314,0,1,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0*29\r\n");
     HAL_Delay(60);
-    GPS_SendCommand("$PGCMD,33,0*6D\r\n");
+    GPS_SendCommand("$PGCMD,33,0*6D\r\n");            // Turn off antenna status ($PGTOP) messages
 }
 
+// Re-initialize USART3 at a new baud and re-arm the 1-byte RX interrupt.
 static void GPS_SwitchToBaud(uint32_t baud)
 {
     if (!s_huart) return;
@@ -135,6 +161,10 @@ static void GPS_SwitchToBaud(uint32_t baud)
     }
 }
 
+// Auto-baud state machine, run from GPS_Tick(). While NMEA lines keep
+// arriving it locks the current baud. If no NMEA line has arrived for
+// GPS_NMEA_SILENT_SWITCH_MS and no switch happened in the last
+// GPS_BAUD_SWITCH_COOLDOWN_MS, it moves to the next baud in s_gps_baud_table.
 static void GPS_AutoBaudTick(uint32_t now_ms)
 {
 #if GPS_AUTO_BAUD_ENABLED
@@ -178,11 +208,13 @@ static void GPS_AutoBaudTick(uint32_t now_ms)
 #endif
 }
 
+// Enable or disable the auto-baud scan at runtime (console command).
 void GPS_SetAutoBaudEnabled(uint8_t enabled)
 {
     s_auto_baud_runtime_enabled = enabled ? 1u : 0u;
 }
 
+// 1 if the auto-baud scan is enabled.
 uint8_t GPS_GetAutoBaudEnabled(void)
 {
     return s_auto_baud_runtime_enabled;
@@ -387,7 +419,8 @@ static void GPS_Parse_GSA(const char *sentence)
     GPS_UpdateFixState();
 }
 
-// Initialize GPS parser with UART handle and enable RX interrupt
+// Initialize GPS parser with UART handle and enable RX interrupt.
+// Also sends the startup configuration (blocking) and enables auto-baud.
 void GPS_Init(UART_HandleTypeDef *huart)
 {
     s_huart = huart;
@@ -424,11 +457,16 @@ void GPS_Init(UART_HandleTypeDef *huart)
     GPS_SetAutoBaudEnabled(1u);
 }
 
+// Total bytes received on USART3 since GPS_Init(); 0 means nothing is wired
+// or the baud is wrong.
 uint32_t GPS_GetRxByteCount(void)
 {
     return s_rx_byte_count;
 }
 
+// Feed one received byte to the NMEA line assembler. Runs in the USART3 RX
+// interrupt; a completed RMC/GGA/GSA line is parsed right here. Lines longer
+// than GPS_LINE_MAX - 1 are thrown away. Checksums are not verified.
 void GPS_RxByte(uint8_t b)
 {
 	s_last_rx_ms = HAL_GetTick();   // mark activity for freshness
@@ -464,9 +502,11 @@ void GPS_RxByte(uint8_t b)
     }
 }
 
+// Main-loop housekeeping: expire a stale fix, publish GPS health to the
+// system health module and run the auto-baud scan.
 void GPS_Tick(uint32_t now_ms)
 {
-    // If stale, drop fix (this mirrors what you were doing in main)
+    // If no byte has arrived for GPS_STALE_MS (5 s), drop the fix
     if (s_last_rx_ms != 0 && (now_ms - s_last_rx_ms) > GPS_STALE_MS) {
         s_rmc_fix_valid = 0;
         s_gga_fix_valid = 0;
@@ -487,11 +527,14 @@ void GPS_Tick(uint32_t now_ms)
     GPS_AutoBaudTick(now_ms);
 }
 
+// Pointer to the live GPS record. It is updated from the RX interrupt, so a
+// reader can see fields from two different sentences.
 const GPS_Data_t* GPS_Get(void)
 {
     return (const GPS_Data_t*)&s_gps;
 }
 
+// HAL tick of the last byte received from the GPS.
 uint32_t GPS_GetLastRxMs(void)
 {
     return s_last_rx_ms;
