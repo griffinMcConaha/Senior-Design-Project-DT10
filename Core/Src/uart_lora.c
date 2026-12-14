@@ -1268,7 +1268,9 @@ void LoRA_Tick(uint32_t now_ms)
     }
 }
 
-// Send state diagnostics to base station (JSON format)
+// Send state frame to base station (tagged ASCII, not JSON):
+//   S:<STATE>,<lat>,<lon>,0.0,<speed>,0,0.0,0
+// Used as the heartbeat while the console test mode is active.
 void LoRA_SendState(uint8_t state, float gps_lat, float gps_lon,
                     int motor_m1, int motor_m2)
 {
@@ -1283,7 +1285,9 @@ void LoRA_SendState(uint8_t state, float gps_lat, float gps_lon,
     lora_uart5_send(msg, "state");
 }
 
-// Send comprehensive telemetry to base station (JSON format)
+// Send compact MANUAL-mode telemetry (tagged ASCII, not JSON):
+//   M:<yaw_deg>,<m1_pct>,<m2_pct>,<imu_ok>,<gps_ok>,<lora_ok>,<degraded>
+// Proximity arguments are accepted but not sent.
 void LoRA_SendManualTelemetry(int motor_m1, int motor_m2,
                                float yaw_deg,
                                uint16_t prox_left_cm, uint16_t prox_right_cm)
@@ -1307,7 +1311,10 @@ void LoRA_SendManualTelemetry(int motor_m1, int motor_m2,
     lora_uart5_send(msg, "manual");
 }
 
-// Send comprehensive telemetry to base station (JSON format)
+// Send full telemetry to base station (tagged ASCII, not JSON):
+//   T:<STATE>,<lat>,<lon>,<yaw_deg>,<speed>,<fix>,<hdop>,<sats>,<m1_pct>,<m2_pct>,<salt_pct>,<brine_pct>
+// speed is |(m1+m2)/2| / 100, a rough 0..1 drive level, not a measured speed.
+// Pitch, temperature and proximity arguments are accepted but not sent.
 void LoRA_SendTelemetry(uint8_t state, float gps_lat, float gps_lon, uint8_t gps_has_fix,
                         uint8_t gps_num_sat, float gps_hdop,
                         int motor_m1, int motor_m2, float yaw_deg, float pitch_deg,
@@ -1331,7 +1338,9 @@ void LoRA_SendTelemetry(uint8_t state, float gps_lat, float gps_lon, uint8_t gps
     lora_uart5_send(msg, "telemetry");
 }
 
-// Send fault information to base station (JSON format)
+// Send fault frame to base station (tagged ASCII, not JSON):
+//   F:<FAULT_NAME>,<ACTION_NAME>
+// Note: nothing in the current firmware calls this function.
 void LoRA_SendFault(uint8_t fault_code, uint8_t action)
 {
     if (!lora_state.huart) return;

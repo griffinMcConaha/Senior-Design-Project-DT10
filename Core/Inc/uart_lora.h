@@ -67,9 +67,10 @@ void LoRA_SendTelemetry(uint8_t state, float gps_lat, float gps_lon, uint8_t gps
                         uint8_t salt_rate, uint8_t brine_rate, float temp_c,
                         uint16_t prox_left_cm, uint16_t prox_right_cm);
 
-// Send compact manual-drive telemetry (call at ~200ms during STATE_MANUAL).
-// Sends only the fields needed for joystick feedback: motor speeds, proximity,
-// heading, and state — keeping air-time short so updates reach the app fast.
+// Send compact manual-drive telemetry during STATE_MANUAL. main.c checks every
+// 300 ms and sends only when a value changed, with a 1200 ms heartbeat.
+// Frame: M:<yaw>,<m1>,<m2>,<imu_ok>,<gps_ok>,<lora_ok>,<degraded>
+// (proximity arguments are accepted but not sent).
 void LoRA_SendManualTelemetry(int motor_m1, int motor_m2,
                                float yaw_deg,
                                uint16_t prox_left_cm, uint16_t prox_right_cm);

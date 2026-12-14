@@ -198,6 +198,11 @@ static uint32_t s_demo_segment_duration_ms = 0;
 static float s_demo_target_heading_deg = 0.0f;
 static uint32_t s_waiting_for_mission_since_ms = 0;
 static uint8_t s_waiting_for_sync_idle_applied = 0;
+// If AUTO (or demo) is entered with no waypoints loaded, the robot stops and
+// waits this long for a mission to arrive over LoRa. After the grace period it
+// creeps straight ahead at AUTO_NO_MISSION_DRIVE_PCT percent on both motors,
+// stopping only when a proximity sensor reports a critical obstacle. This was
+// used for demos; be aware of it before entering AUTO without a mission.
 #define AUTO_MISSION_SYNC_GRACE_MS 6000u
 #define AUTO_NO_MISSION_DRIVE_PCT 24
 

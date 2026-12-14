@@ -666,11 +666,13 @@ int main(void)
   SystemHealth_Init();
   
   // Hardware watchdog (IWDG): protects against deadlocks and blocking loops
-  // Direct register access: Timeout = (Reload + 1) * 2 * Prescaler / LSI_FREQ
-  // LSI_FREQ ≈ 32 kHz, Prescaler=64, Reload=4095 → ~2.0 second timeout
+  // Direct register access: Timeout = (Reload + 1) * Prescaler / LSI_FREQ
+  // On STM32F4 (RM0090) IWDG_PR = 3 selects divide-by-32, so with LSI ≈ 32 kHz
+  // and Reload = 4095 the timeout is about 4.1 s (LSI is not trimmed, so the
+  // real value varies between boards). The boot message below says ~2 s.
   // Sequence: unlock key register, set prescaler, set reload, start
   IWDG->KR = 0x5555;           // Unlock write to PR and RLR
-  IWDG->PR = 3;                // Prescaler: 3 = divide by 64
+  IWDG->PR = 3;                // Prescaler: 3 = divide by 32 (RM0090)
   IWDG->RLR = 4095;            // Reload value (max = 4095)
   IWDG->KR = 0xCCCC;           // Start watchdog
   printf("[WATCHDOG] Hardware watchdog initialized (~2 second timeout)\r\n");
@@ -1003,7 +1005,7 @@ int main(void)
                  // LEDs
                  SystemHealth_UpdateLeds(RobotSM_Current(&g_sm), imu_ok, gps->has_fix);
 
-          // ===== Fast LoRa telemetry during manual drive (200 ms = 5 Hz) =====
+          // ===== Fast LoRa telemetry during manual drive (checked every 300 ms, 1200 ms heartbeat) =====
             // Sends compact telemetry only when values changed or at a heartbeat.
             // This avoids saturating LoRa with repetitive MANUAL packets.
           if (lora_manual_feedback_enabled && RobotSM_Current(&g_sm) == STATE_MANUAL &&
