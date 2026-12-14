@@ -198,9 +198,15 @@ static uint32_t s_demo_segment_duration_ms = 0;
 static float s_demo_target_heading_deg = 0.0f;
 static uint32_t s_waiting_for_mission_since_ms = 0;
 static uint8_t s_waiting_for_sync_idle_applied = 0;
+// If AUTO (or demo) is entered with no waypoints loaded, the robot stops and
+// waits this long for a mission to arrive over LoRa. After the grace period it
+// creeps straight ahead at AUTO_NO_MISSION_DRIVE_PCT percent on both motors,
+// stopping only when a proximity sensor reports a critical obstacle. This was
+// used for demos; be aware of it before entering AUTO without a mission.
 #define AUTO_MISSION_SYNC_GRACE_MS 6000u
 #define AUTO_NO_MISSION_DRIVE_PCT 24
 
+// Wrap an angle in degrees into [0, 360).
 static float Demo_Normalize360(float angle)
 {
     while (angle < 0.0f) angle += 360.0f;
@@ -208,6 +214,9 @@ static float Demo_Normalize360(float angle)
     return angle;
 }
 
+// Bearing in degrees (0 = north, clockwise) from one waypoint to the next,
+// using a flat-earth approximation (111,000 m per degree, longitude scaled by
+// cos(latitude)). Fine for the short legs of an indoor demo.
 static float Demo_LocalHeadingBetweenWaypoints(const Waypoint_t *from, const Waypoint_t *to)
 {
     if (!from || !to) return 0.0f;
@@ -220,6 +229,9 @@ static float Demo_LocalHeadingBetweenWaypoints(const Waypoint_t *from, const Way
     return Demo_Normalize360(heading);
 }
 
+// How long to drive a demo leg: distance / 0.28 m/s, clamped to 0.3-8 s.
+// This is open-loop timing, so the real distance covered depends on the
+// floor and battery.
 static uint32_t Demo_SegmentDurationMs(const Waypoint_t *from, const Waypoint_t *to)
 {
     if (!from || !to) return DEMO_MIN_SEGMENT_MS;
@@ -236,6 +248,7 @@ static uint32_t Demo_SegmentDurationMs(const Waypoint_t *from, const Waypoint_t 
     return (uint32_t)(duration_ms_f + 0.5f);
 }
 
+// Start a demo leg: store the target heading and drive time, begin with the turn phase.
 static void Demo_BeginSegment(const Waypoint_t *from, const Waypoint_t *to)
 {
     s_demo_target_heading_deg = Demo_LocalHeadingBetweenWaypoints(from, to);
@@ -249,6 +262,16 @@ static void Demo_BeginSegment(const Waypoint_t *from, const Waypoint_t *to)
            (unsigned long)s_demo_segment_duration_ms);
 }
 
+// AUTO-mode control used when demo mode is on (g_demo_mode_active): no GPS.
+// For each leg it first turns in place toward the bearing between the two
+// waypoints (until within 10 deg, 1.2 s timeout, or the IMU is not OK), then
+// drives forward for the computed time with heading-PID trim, then advances
+// to the next waypoint. Waypoint 0 is treated as the start point and skipped.
+// The salt/brine rates of the target waypoint are sent every tick. With no
+// mission it first loads any waypoints staged in mission.c; failing that it
+// stops, waits 6 s, then creeps forward at 24% (see AUTO_MISSION_SYNC_GRACE_MS).
+// NOTE: in this firmware version DEMOON cannot be received over LoRa (see
+// uart_lora.c), so this path is not reachable without a code change.
 static void IndoorDemoControl_Task(void)
 {
     extern RobotSM_t g_sm;
@@ -774,11 +797,16 @@ void Handle_Error(void)
 // Emergency stop handler: critical failure or user button, latched until reset
 static uint8_t s_estop_logged = 0;
 
+// Re-arm the one-time ESTOP log message; called when the ESTOP latch is released.
 void Emergency_Stop_ResetOnce(void)
 {
     s_estop_logged = 0;
 }
 
+// ESTOP state handler, run every control tick while latched: stop both
+// motors and log once per latch. The log text mentions PAUSE plus a manual
+// command, but the code clears the latch only with RESET (LoRa X/RESET or the
+// console); see RobotSM_RequestEstopReset().
 void Emergency_Stop(void)
 {
     // Ensure motors are stopped immediately

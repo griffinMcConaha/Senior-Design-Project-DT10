@@ -8,6 +8,10 @@
  * (e.g., sensor processors, auxiliary controllers).
  *
  * Transport: CAN Bus (primary) or UART (secondary/fallback)
+ *
+ * STATUS: reserved / not used. No source file includes this header. The links
+ * that are actually in use are plain ASCII lines on UART4 (SB ESP32) and
+ * UART5 (LoRa gateway); see docs/PROTOCOLS.md.
  * 
  * Created on: Jan 2026
  */

@@ -7,11 +7,20 @@
 
 // ============================================================================
 // SALT AND BRINE DISPERSION CONTROL (PHASE 4)
-// UART 4 communication with dispersion ESP32 (9600 baud)
+// UART4 (PC10 TX / PC11 RX) link to the dispersion ESP32 at 230400 baud (set
+// in MX_UART4_Init). Some log strings below still say 9600; that is out of date.
+//
+// The STM32 only sends text commands; the ESP32 drives the DACs, enables and
+// sensors. Outbound lines: SALT:<s>,BRINE:<b>, STARTUP_CHECK, STARTUP_BYPASS
+// and raw test commands. Inbound lines: STATUS:... replies and FLOW: telemetry
+// (about every 150 ms). See docs/PROTOCOLS.md.
+//
+// All transmits use blocking HAL_UART_Transmit (a ~20-byte line takes about
+// 1 ms at 230400 baud), so they are called from the main loop only.
 // ============================================================================
 
 #define DISP_RX_BUFFER_SIZE 128
-#define DISP_RATE_RESEND_MS 1500u
+#define DISP_RATE_RESEND_MS 1500u   // Identical rates are resent at most this often
 
 typedef struct {
     UART_HandleTypeDef *huart;  // UART 4 handle
@@ -41,6 +50,9 @@ typedef struct {
 
 static Dispersion_State_t disp_state = {0};
 
+// Ask the ESP32 to run its 180 s brine agitation check (STARTUP_CHECK). Until
+// the check ends, Dispersion_SetRate() drops salt/brine commands. Not used by
+// the normal boot path, which bypasses the check instead.
 void Dispersion_RequestStartupCheck(void)
 {
     if (!disp_state.initialized || !disp_state.huart)
@@ -62,6 +74,8 @@ void Dispersion_RequestStartupCheck(void)
     }
 }
 
+// Tell the ESP32 to skip its startup check (STARTUP_BYPASS) and mark the gate
+// open locally. main.c calls this once at boot.
 void Dispersion_BypassStartupCheck(void)
 {
     if (!disp_state.initialized || !disp_state.huart)
@@ -120,6 +134,10 @@ void Dispersion_Init(UART_HandleTypeDef *huart4)
 // Set dispersion rates as direct pass-through percentages
 // salt_rate: 0-100 (0-100% output)
 // brine_rate: 0-100 (0-100% output)
+// Used by AUTO mode for each waypoint's rates. Values above 100 are clamped.
+// Dropped (with a log line) while the local startup gate is closed. If the
+// rates have not changed, the line is resent only every DISP_RATE_RESEND_MS so
+// a lost line is repaired without flooding UART4.
 void Dispersion_SetRate(uint8_t salt_rate, uint8_t brine_rate)
 {
     if (!disp_state.initialized)
@@ -177,6 +195,8 @@ void Dispersion_SetRate(uint8_t salt_rate, uint8_t brine_rate)
 }
 
 // Set dispersion rates directly without ratio enforcement (test/diagnostic use)
+// Unlike Dispersion_SetRate() this ignores the local startup gate (the ESP32
+// still applies its own) and allows an identical resend after 250 ms.
 void Dispersion_SetRateDirect(uint8_t salt_rate, uint8_t brine_rate)
 {
     if (!disp_state.initialized)
@@ -214,6 +234,8 @@ void Dispersion_SetRateDirect(uint8_t salt_rate, uint8_t brine_rate)
            disp_state.salt_rate_percent, disp_state.brine_rate_percent);
 }
 
+// Send a bare percentage line ("<n>\r\n"). Not called anywhere; the current
+// ESP32 firmware answers a bare number with STATUS:ERROR,BAD_CMD.
 void Dispersion_SendPercentOnly(uint8_t percent)
 {
     if (!disp_state.initialized)
@@ -238,6 +260,9 @@ void Dispersion_SendPercentOnly(uint8_t percent)
     printf("[DISP] Percent-only test send: %u%%\r\n", percent);
 }
 
+// Send any text line to the ESP32, adding CR LF if missing. Used for the
+// AGITATOR/THROWER/RELAY/VIBRATION test commands. Text longer than 189 bytes
+// is cut off.
 void Dispersion_SendRaw(const char *text)
 {
     if (!disp_state.initialized || !text || text[0] == '\0')
@@ -277,30 +302,29 @@ void Dispersion_SendRaw(const char *text)
 uint16_t Dispersion_ReadSaltFlow(void)
 {
     // The STM32 relies on the latest flow value reported by the dispersion ESP32.
-
-    // Return last cached value
-    
-    // Placeholder: Return last cached value
+    // The ESP32 has no salt flow sensor: this figure is its brine flow / 9.
     return disp_state.salt_flow_mlmin;
 }
 
 // Read brine pump flow from sensor (mL/min)
-// Returns: Flow rate in mL/min, 0 if sensor error
+// Returns the last value from the ESP32's FLOW: frames (its flow meter), or 0
+// before any frame has arrived. There is no local ADC reading.
 uint16_t Dispersion_ReadBrineFlow(void)
 {
-    // TODO: Read ADC from brine flow sensor
-    // Convert ADC to mL/min (depends on sensor specs)
-    
-    // Placeholder: Return last cached value
     return disp_state.brine_flow_mlmin;
 }
 
+// Last salt auger RPM from the ESP32's FLOW: frames.
 float Dispersion_ReadRPM(void)
 {
     return disp_state.rpm_feedback;
 }
 
 // Process incoming byte from UART 4 RX (call from ISR)
+// Called from HAL_UART_RxCpltCallback, so a complete line is parsed (sscanf,
+// printf) inside the interrupt. Lines are split on CR/LF; text before
+// "STATUS:" or "FLOW:" is skipped and lines with neither are dropped.
+// Recognized replies update the startup gate and the cached flow/RPM values.
 void Dispersion_RxByte(uint8_t byte)
 {
     if (!disp_state.initialized) return;
@@ -431,6 +455,10 @@ void Dispersion_RxByte(uint8_t byte)
 }
 
 // Dispersion task - called periodically to monitor/telemetry only
+// main.c calls it every control tick while in AUTO. It force-opens the startup
+// gate if a check runs past 190 s, warns about a possible clog when a rate
+// above 10% sees under 5 mL/min of flow (printed every tick while true), and
+// logs flows every 5 s.
 void Dispersion_Task(void)
 {
     if (!disp_state.initialized)
@@ -486,6 +514,8 @@ const char* Dispersion_GetLastStatus(void)
     return disp_state.last_status;
 }
 
+// Link statistics for diagnostics: tick of the last TX/RX line, line counts,
+// and raw bytes received (including noise).
 uint32_t Dispersion_GetLastTxMs(void)
 {
     return disp_state.last_tx_ms;
@@ -511,6 +541,7 @@ uint32_t Dispersion_GetRawRxByteCount(void)
     return disp_state.raw_rx_byte_count;
 }
 
+// Store the verbose-test flag. Nothing reads it in this version.
 void Dispersion_SetTestResponseMode(uint8_t enable)
 {
     disp_state.verbose_test_responses = enable ? 1u : 0u;

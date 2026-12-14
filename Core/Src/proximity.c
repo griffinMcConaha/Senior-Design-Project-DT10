@@ -542,6 +542,7 @@ uint16_t Proximity_GetLastLeft(void)
     return prox_state.distance_left_cm;
 }
 
+// Same as Proximity_GetLastLeft() for the right sensor.
 uint16_t Proximity_GetLastRight(void)
 {
     return prox_state.distance_right_cm;

@@ -41,6 +41,9 @@ static const char* StateToString(RobotState_t state)
     }
 }
 
+// Write the loaded mission and its progress to the flash checkpoint.
+// Does nothing when no mission is loaded. Each call erases a flash sector,
+// so it is only used on state entry, mission load/reset and waypoint advance.
 static void PersistMissionState(const RobotSM_t *sm)
 {
     if (!sm || !sm->mission.waypoints || sm->mission.total_waypoints == 0) {
@@ -176,6 +179,10 @@ void RobotSM_Request(RobotSM_t *sm, RobotState_t new_state)
     }
 }
 
+// Handle the RESET / X command: ask to leave ESTOP for PAUSE. The health
+// module's ESTOP flag is cleared right away; the state machine latch is
+// released on the next RobotSM_HandleTransitions(). A new ESTOP button press
+// after this latches ESTOP again.
 void RobotSM_RequestEstopReset(RobotSM_t *sm)
 {
     if (!sm) return;
@@ -193,7 +200,8 @@ void RobotSM_RequestEstopReset(RobotSM_t *sm)
     printf("[SM] ESTOP reset requested (RESET command)\r\n");
 }
 
-// Set fault code and record timestamp (transition to ERROR is handled here)
+// Record a fault and request ERROR. The transition itself happens on the next
+// RobotSM_HandleTransitions(). The timestamp is not filled in yet (always 0).
 void RobotSM_SetFault(RobotSM_t *sm, FaultCode_t fault)
 {
     if (!sm) return;
@@ -234,7 +242,9 @@ FaultCode_t RobotSM_GetFault(const RobotSM_t *sm)
     return sm ? sm->fault_code : FAULT_NONE;
 }
 
-// Load mission waypoints
+// Point the state machine at a waypoint array (normally the mission module's
+// buffer) and restart progress at the first waypoint. The array is not copied,
+// so it must stay valid while the mission runs.
 void RobotSM_LoadMission(RobotSM_t *sm, Waypoint_t *waypoints, uint16_t count)
 {
     if (!sm || !waypoints || count == 0) return;
@@ -259,7 +269,9 @@ void RobotSM_ResetMission(RobotSM_t *sm)
     printf("[SM] Mission reset to waypoint 0\r\n");
 }
 
-// Advance to next waypoint (returns true if more exist, false if complete)
+// Advance to next waypoint (returns true if more exist, false if complete).
+// On completion the flash checkpoint is erased so the mission is not restored
+// after the next reset.
 bool RobotSM_AdvanceWaypoint(RobotSM_t *sm)
 {
     if (!sm || !sm->mission.waypoints) return false;
@@ -284,7 +296,11 @@ bool RobotSM_AdvanceWaypoint(RobotSM_t *sm)
     return has_more;
 }
 
-// Validate and apply state transitions with comprehensive safety checks
+// Apply a pending state request, called once per control tick.
+// Any requested state is accepted, with two rules: leaving a latched ESTOP
+// needs a RESET request first, and leaving ERROR for
+// MANUAL, AUTO or PAUSE clears the stored fault. RobotSM_OnEnter() then runs
+// the entry actions for the new state.
 void RobotSM_HandleTransitions(RobotSM_t *sm)
 {
     if (!sm) return;
@@ -339,7 +355,8 @@ void RobotSM_HandleTransitions(RobotSM_t *sm)
     RobotSM_OnEnter(sm->current, sm);
 }
 
-// Dispatch to state-specific control task based on current state
+// Dispatch to state-specific control task based on current state.
+// Called once per 50 Hz control tick after RobotSM_HandleTransitions().
 void RobotSM_Update(RobotSM_t *sm)
 {
     if (!sm) return;

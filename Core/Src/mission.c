@@ -9,21 +9,29 @@
  * about whether the mission was active when the checkpoint was written.
  */
 
-/* NOTE: Must point at a free flash sector reserved for mission storage. */
+/* NOTE: Must point at a free flash sector reserved for mission storage.
+ * Sector 11 is the last 128 KB sector of the 1 MB STM32F407VG (0x080E0000 to
+ * 0x080FFFFF). STM32F407VGTX_FLASH.ld limits FLASH to 896K so program code
+ * never lands in this sector. */
 #define MISSION_FLASH_BASE         0x080E0000u
 #define MISSION_FLASH_SECTOR       FLASH_SECTOR_11
 #define MISSION_FLASH_VOLTAGE      FLASH_VOLTAGE_RANGE_3
 
-/* Magic/version protect against reading random flash as a valid checkpoint. */
-#define MISSION_PERSIST_MAGIC      0x4D495331u
+/* Magic/version protect against reading random flash as a valid checkpoint.
+ * Bump the version whenever MissionCheckpoint_t or Waypoint_t changes layout,
+ * so an old checkpoint is ignored instead of being misread. */
+#define MISSION_PERSIST_MAGIC      0x4D495331u   /* ASCII "MIS1" */
 #define MISSION_PERSIST_VERSION    1u
 
+/* Runtime copy of the mission being built or flown (RAM only). */
 typedef struct {
     MissionMetadata_t metadata;
     Waypoint_t waypoints[MAX_WAYPOINTS];
     uint16_t waypoint_count;
 } Mission_t;
 
+/* Exact byte image written to the flash sector. The whole struct is written
+ * every time, including unused waypoint slots (zeroed). */
 typedef struct {
     uint32_t magic;
     uint16_t version;
@@ -43,6 +51,7 @@ static MissionRestoreInfo_t g_restore_info = {0};
 
 // Lightweight checksum over the persisted mission blob so corrupted flash
 // checkpoints can be rejected before they affect runtime mission state.
+// This is 32-bit FNV-1a (offset basis 2166136261, prime 16777619).
 static uint32_t Mission_ChecksumBytes(const uint8_t *data, size_t len)
 {
     uint32_t hash = 2166136261u;
@@ -53,12 +62,17 @@ static uint32_t Mission_ChecksumBytes(const uint8_t *data, size_t len)
     return hash;
 }
 
+/* Zero the RAM mission (name, metadata and waypoints). */
 static void Mission_ResetRuntime(void)
 {
     /* Clears runtime mission only (does not touch flash). */
     memset(&g_current_mission, 0, sizeof(g_current_mission));
 }
 
+/* Validate the checkpoint stored in flash and copy it to *out_checkpoint.
+ * Checks magic, version, waypoint count, index range and checksum.
+ * Returns 1 when a valid checkpoint was copied, 0 otherwise (erased flash
+ * reads as 0xFF and fails the magic check). */
 static uint8_t Mission_ReadCheckpoint(MissionCheckpoint_t *out_checkpoint)
 {
     if (!out_checkpoint) {
@@ -87,6 +101,10 @@ static uint8_t Mission_ReadCheckpoint(MissionCheckpoint_t *out_checkpoint)
     return 1;
 }
 
+/* Erase the mission sector and program *checkpoint into it byte by byte.
+ * Returns 1 on success, 0 if the erase or any byte write failed.
+ * Blocking: the CPU stalls while the 128 KB sector erases (on the order of a
+ * second), so call it only on state changes, never from the control tick. */
 static uint8_t Mission_WriteCheckpoint(const MissionCheckpoint_t *checkpoint)
 {
     if (!checkpoint) {
@@ -123,11 +141,14 @@ static uint8_t Mission_WriteCheckpoint(const MissionCheckpoint_t *checkpoint)
     return 1;
 }
 
+/* Forget the RAM mission. The flash checkpoint is left alone. */
 void Mission_ClearCurrent(void)
 {
     Mission_ResetRuntime();
 }
 
+/* Erase the flash checkpoint and the cached restore info. The RAM mission is
+ * left alone. Erase errors are ignored. */
 void Mission_ClearPersisted(void)
 {
     HAL_FLASH_Unlock();
@@ -146,6 +167,9 @@ void Mission_ClearPersisted(void)
     printf("[MISSION] Cleared persisted mission checkpoint\r\n");
 }
 
+/* Called once at boot. Clears the RAM mission and, if flash holds a valid
+ * checkpoint, reloads its waypoints and remembers the saved index and active
+ * flag in g_restore_info. It does not start or resume a mission itself. */
 void Mission_Init(void)
 {
     MissionCheckpoint_t checkpoint;
@@ -175,6 +199,8 @@ void Mission_Init(void)
     printf("[MISSION] Module initialized (no saved checkpoint)\r\n");
 }
 
+/* Start a new, empty RAM mission named `name` ("Mission" if NULL).
+ * The description is only printed. Always returns 1. */
 uint8_t Mission_Create(const char *name, const char *description)
 {
     Mission_ResetRuntime();
@@ -190,6 +216,8 @@ uint8_t Mission_Create(const char *name, const char *description)
     return 1;
 }
 
+/* Append a waypoint. Rates are percent (0-100) and are stored as 0.0-1.0.
+ * Returns 0 if the mission already holds MAX_WAYPOINTS. */
 uint8_t Mission_AddWaypoint(float latitude, float longitude, uint8_t salt_rate, uint8_t brine_rate)
 {
     if (g_current_mission.waypoint_count >= MAX_WAYPOINTS) {
@@ -213,6 +241,7 @@ uint8_t Mission_AddWaypoint(float latitude, float longitude, uint8_t salt_rate, 
     return 1;
 }
 
+/* Drop the most recently added waypoint, if any. */
 void Mission_RemoveLastWaypoint(void)
 {
     if (g_current_mission.waypoint_count > 0) {
@@ -241,6 +270,10 @@ static float Haversine_Distance(float lat1, float lon1, float lat2, float lon2)
     return R * c;
 }
 
+/* Fill in the planning estimates in the mission metadata: path length,
+ * covered area (length x effective width), salt and brine needed and run time.
+ * The material and speed figures are rough planning constants, not
+ * measurements; see the comments below. */
 void Mission_CalculateStats(float robot_width_m, float coverage_overlap_m)
 {
     if (g_current_mission.waypoint_count == 0) {
@@ -274,11 +307,13 @@ void Mission_CalculateStats(float robot_width_m, float coverage_overlap_m)
     g_current_mission.metadata.estimated_time_s = (uint32_t)estimated_time;
 }
 
+/* Number of waypoints in the RAM mission. */
 uint16_t Mission_GetWaypointCount(void)
 {
     return g_current_mission.waypoint_count;
 }
 
+/* Read-only view of the RAM mission's metadata. */
 const MissionMetadata_t* Mission_GetMetadata(void)
 {
     return &g_current_mission.metadata;
@@ -290,6 +325,7 @@ Waypoint_t* Mission_GetWaypoints(void)
     return g_current_mission.waypoints;
 }
 
+/* Print the mission metadata to the debug console. */
 void Mission_PrintSummary(void)
 {
     const MissionMetadata_t *meta = &g_current_mission.metadata;
@@ -304,6 +340,11 @@ void Mission_PrintSummary(void)
     printf("====================================\r\n\r\n");
 }
 
+/* Save the RAM mission plus the given progress index and active flag to
+ * flash. Called by the state machine on every state change and waypoint
+ * advance. Returns 1 on success (or when there is nothing to save), 0 if the
+ * flash write failed. Erases the whole sector each time, see
+ * Mission_WriteCheckpoint(). */
 uint8_t Mission_PersistCurrent(uint16_t current_index, uint8_t mission_active)
 {
     if (g_current_mission.waypoint_count == 0) {
@@ -346,6 +387,8 @@ uint8_t Mission_PersistCurrent(uint16_t current_index, uint8_t mission_active)
     return 1;
 }
 
+/* Copy what is known about the saved checkpoint into *out_info.
+ * Returns 1 if a saved mission exists. */
 uint8_t Mission_RestoreInfo(MissionRestoreInfo_t *out_info)
 {
     if (!out_info) {
@@ -355,6 +398,8 @@ uint8_t Mission_RestoreInfo(MissionRestoreInfo_t *out_info)
     return g_restore_info.has_saved_mission;
 }
 
+/* Reload the RAM mission from the flash checkpoint. Only slot 0 exists.
+ * Returns 1 on success, 0 if there is no valid checkpoint. */
 uint8_t Mission_Load(uint8_t slot)
 {
     if (slot != 0u) {
@@ -383,6 +428,7 @@ uint8_t Mission_Load(uint8_t slot)
     return 1;
 }
 
+/* Re-save the RAM mission to flash slot 0 with the last known progress. */
 uint8_t Mission_Save(uint8_t slot)
 {
     if (slot != 0u) {
@@ -393,6 +439,7 @@ uint8_t Mission_Save(uint8_t slot)
     return Mission_PersistCurrent(g_restore_info.current_index, g_restore_info.mission_active);
 }
 
+/* Erase the flash checkpoint (slot 0 only). */
 void Mission_Delete(uint8_t slot)
 {
     if (slot != 0u) {

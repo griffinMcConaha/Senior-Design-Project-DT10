@@ -2,11 +2,12 @@
  * @file system_health.h
  * @brief System safety monitoring, emergency stop, and sensor health tracking
  * 
- * Safety Priority (for state transitions):
- * 1. ESTOP button → STATE_ESTOP (highest priority)
- * 2. IMU failure → STATE_ESTOP (cannot navigate safely)
- * 3. GPS loss → STATE_ERROR (cannot follow path)
- * 4. Sensor degradation → log warning, continue monitoring
+ * Safety behavior as implemented in SystemHealth_SafetyCheck():
+ * 1. ESTOP button (or an already-latched ESTOP) → STATE_ESTOP.
+ * 2. IMU or GPS loss is recorded as a sensor status (used for LEDs and
+ *    telemetry health flags) but does NOT force a state change.
+ *    Earlier versions sent IMU loss to ESTOP and GPS loss to ERROR; that
+ *    was relaxed so field driving is not blocked by a flaky sensor.
  * 
  * Emergency Stop: Once triggered, requires explicit reset via SystemHealth_ResetEmergencyStop()
  */
@@ -64,7 +65,8 @@ void SystemHealth_Init(void);
  * @param out_request_state Requested state if return=1
  * @return 1=transition requested, 0=no change needed
  * 
- * Priority order: ESTOP button → IMU failure → GPS loss
+ * Only the ESTOP button or a latched ESTOP requests a transition (to ESTOP).
+ * IMU/GPS status is updated for reporting only.
  * Never downgrades from ESTOP (must explicitly reset)
  */
 uint8_t SystemHealth_SafetyCheck(const SystemHealthInputs_t *in,

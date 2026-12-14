@@ -67,9 +67,10 @@ void LoRA_SendTelemetry(uint8_t state, float gps_lat, float gps_lon, uint8_t gps
                         uint8_t salt_rate, uint8_t brine_rate, float temp_c,
                         uint16_t prox_left_cm, uint16_t prox_right_cm);
 
-// Send compact manual-drive telemetry (call at ~200ms during STATE_MANUAL).
-// Sends only the fields needed for joystick feedback: motor speeds, proximity,
-// heading, and state — keeping air-time short so updates reach the app fast.
+// Send compact manual-drive telemetry during STATE_MANUAL. main.c checks every
+// 300 ms and sends only when a value changed, with a 1200 ms heartbeat.
+// Frame: M:<yaw>,<m1>,<m2>,<imu_ok>,<gps_ok>,<lora_ok>,<degraded>
+// (proximity arguments are accepted but not sent).
 void LoRA_SendManualTelemetry(int motor_m1, int motor_m2,
                                float yaw_deg,
                                uint16_t prox_left_cm, uint16_t prox_right_cm);
@@ -79,8 +80,11 @@ void LoRA_SendManualTelemetry(int motor_m1, int motor_m2,
 // action: action taken (0=PAUSE, 1=ESTOP, 2=LOG_ONLY)
 void LoRA_SendFault(uint8_t fault_code, uint8_t action);
 
-// Inject a text command directly into the same parser/pending-command path
-// used by LoRa RX. Returns 1 if accepted, 0 if invalid.
+// Inject a text command into the pending-command path. Returns 1 if accepted,
+// 0 if invalid. Note: this uses lora_accept_command_text(), which is a
+// separate, fuller parser than the one radio lines go through (it also knows
+// DEMOON/DEMOOFF, WPB: and the short aliases). Nothing calls this function in
+// the current firmware; see the header comment in uart_lora.c.
 uint8_t LoRA_InjectCommandText(const char *text);
 
 // Parse and execute incoming command
@@ -96,7 +100,7 @@ uint8_t LoRA_GetPendingResetRequest(void);
 // Returns: 1 if command available, 0 otherwise
 uint8_t LoRA_GetPendingManualCommand(LoRA_ManualCommand_t *out_cmd);
 
-// Demo mode helpers
+// Demo mode helpers (set only by DEMOON/DEMOOFF via LoRA_InjectCommandText)
 uint8_t LoRA_IsDemoModeEnabled(void);
 uint8_t LoRA_GetPendingDemoModeChange(uint8_t *out_enabled);
 

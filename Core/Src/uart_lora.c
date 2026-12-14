@@ -13,6 +13,27 @@
  * link. It normalizes command ingress, streams telemetry/diagnostics outward,
  * and tracks link health so the rest of the firmware can reason about command
  * freshness instead of raw UART bytes.
+ *
+ * Data flow:
+ *   UART5 RX interrupt -> LoRA_RxByte() pushes the byte into a 512-byte ring
+ *   (no parsing in the ISR) -> LoRA_ProcessRxQueue() in the main loop pops
+ *   bytes into lora_process_rx_byte(), which builds a line, unwraps the
+ *   optional "S:<seq>:" stream header / M:/E: chunks, and parses it. Parsed
+ *   results are left as "pending" flags that main.c collects with the
+ *   LoRA_GetPending*() getters each loop and acts on.
+ *
+ * IMPORTANT: there are two command parsers in this file.
+ *   - lora_process_rx_byte() is the one the radio actually uses. It accepts
+ *     state commands, manual/test commands, and only WPCLEAR, WP:<...> and
+ *     WPLOAD:<n> for waypoints (exact, upper-case, no short aliases).
+ *   - lora_accept_command_text() additionally knows DEMOON/DEMOOFF, WPB:
+ *     batches and the WC/W/WB/WL aliases, but it is only reached through
+ *     LoRA_InjectCommandText(), which nothing in this firmware calls.
+ *   So in this version DEMOON/DEMOOFF and WPB: lines from the radio are
+ *   counted as invalid and get no ACK. See docs/PROTOCOLS.md.
+ *
+ * Outgoing frames (T:, M:, S:, F:, ACK:...) are sent with a blocking
+ * HAL_UART_Transmit capped at 20 ms each.
  */
 
 // ============================================================================
@@ -22,6 +43,13 @@
 // ============================================================================
 
 #define LORA_RX_BUFFER_SIZE 256
+// Tuning constants:
+//  COMMAND_TIMEOUT_MS   - a half-received line older than this is discarded
+//  UART_TX_TIMEOUT_MS   - max blocking time per outgoing frame
+//  HEALTH_INACTIVE_MS   - no RX or TX for this long counts as "stale"
+//  HEALTH_*_TICKS       - LoRA_Tick() calls needed to flip SENSOR_LORA to
+//                         TIMEOUT (5 stale) or back to OK (2 fresh)
+//  TX_FAIL_TIMEOUT_STREAK is defined but not used in this file.
 #define LORA_COMMAND_TIMEOUT_MS 2500
 #define LORA_STREAM_BUFFER_SIZE 512
 #define LORA_ISR_QUEUE_SIZE 512
@@ -32,6 +60,8 @@
 #define LORA_HEALTH_STALE_TICKS_TO_TIMEOUT 5u
 #define LORA_HEALTH_FRESH_TICKS_TO_RECOVER 2u
 
+// All module state. Written from the main loop only, except the ISR ring
+// indices (isr_q_head written by the ISR, isr_q_tail by the main loop).
 typedef struct {
     UART_HandleTypeDef *huart;
     uint8_t rx_buffer[LORA_RX_BUFFER_SIZE];
@@ -79,6 +109,8 @@ typedef struct {
 static LoRA_State_t lora_state = {0};
 static uint8_t s_lora_verbose = 0;
 
+// ISR side of the single-producer/single-consumer byte ring. Returns 0 and
+// counts an overflow (byte dropped) when the ring is full.
 static uint8_t lora_isr_queue_push(uint8_t byte)
 {
     uint16_t head = lora_state.isr_q_head;
@@ -93,6 +125,7 @@ static uint8_t lora_isr_queue_push(uint8_t byte)
     return 1;
 }
 
+// Main-loop side of the byte ring. Returns 0 when the ring is empty.
 static uint8_t lora_isr_queue_pop(uint8_t *out_byte)
 {
     if (!out_byte) return 0;
@@ -107,6 +140,11 @@ static uint8_t lora_isr_queue_pop(uint8_t *out_byte)
     return 1;
 }
 
+// First-byte filter: a line whose first byte is not '{' or one of
+// C S A M P E W D F B L R J T (any case) is dropped up to the next newline.
+// Note that 'X' (short RESET) and 'V' (bare "VIBRATION ON/OFF") are not in
+// the list, so those only get through when the line is wrapped in an
+// "S:<seq>:" stream header (the filter only sees the header's 'S').
 static uint8_t lora_is_valid_start_byte(uint8_t byte, uint8_t upper)
 {
     // Accept common command starts used by server/app/base-station payloads.
@@ -118,6 +156,8 @@ static uint8_t lora_is_valid_start_byte(uint8_t byte, uint8_t upper)
                      upper == 'J' || upper == 'T');
 }
 
+// A line that starts with 'C' must start with "CMD:"; returns 1 (reject and
+// restart the line) as soon as bytes 1-3 do not match.
 static uint8_t lora_cmd_prefix_rejects_byte(uint16_t rx_index, uint8_t first_char, uint8_t upper_byte, uint8_t byte)
 {
     if ((uint8_t)toupper((unsigned char)first_char) != 'C') {
@@ -137,6 +177,7 @@ static uint8_t lora_cmd_prefix_rejects_byte(uint16_t rx_index, uint8_t first_cha
     return 0;
 }
 
+// RobotState_t value -> name used in ACK:STATE: and T:/S: frames.
 static const char* lora_state_name(uint8_t state)
 {
     switch (state)
@@ -150,6 +191,7 @@ static const char* lora_state_name(uint8_t state)
     }
 }
 
+// Manual command -> name used in ACK:CMD:<name>.
 static const char* lora_manual_cmd_name(LoRA_ManualCommand_t cmd)
 {
     switch (cmd)
@@ -177,6 +219,8 @@ static const char* lora_manual_cmd_name(LoRA_ManualCommand_t cmd)
     }
 }
 
+// "ACK:STATE:<name>" - the command was parsed, not that the state machine
+// accepted the transition.
 static void lora_send_received_ack_for_state(uint8_t requested_state)
 {
     char ack_msg[48];
@@ -184,6 +228,8 @@ static void lora_send_received_ack_for_state(uint8_t requested_state)
     LoRA_SendRaw(ack_msg);
 }
 
+// "ACK:S:<seq>" for a sequenced joystick (J:) packet, else
+// "ACK:CMD:<name>".
 static void lora_send_received_ack_for_manual(LoRA_ManualCommand_t cmd)
 {
     char ack_msg[48];
@@ -197,6 +243,7 @@ static void lora_send_received_ack_for_manual(LoRA_ManualCommand_t cmd)
     LoRA_SendRaw(ack_msg);
 }
 
+// Clamp to -100..100.
 static int8_t lora_clamp_percent(int value)
 {
     if (value > 100) return 100;
@@ -204,6 +251,8 @@ static int8_t lora_clamp_percent(int value)
     return (int8_t)value;
 }
 
+// Find "<key>:" anywhere in payload and parse the integer after it, clamped
+// to -100..100. Returns 0 if the key or a number is missing.
 static uint8_t lora_parse_percent_field(const char *payload, const char *key, int8_t *out_value)
 {
     if (!payload || !key || !out_value) return 0;
@@ -222,6 +271,9 @@ static uint8_t lora_parse_percent_field(const char *payload, const char *key, in
     return 1;
 }
 
+// Parse "D:<drive>,<turn>[,S:<seq>]" (percent). The optional S:<seq> is
+// checked for syntax but its value is discarded, so D: frames are not
+// ordered; only J: frames are.
 static uint8_t lora_parse_compact_drive(const char *payload, int8_t *out_drive, int8_t *out_turn)
 {
     if (!payload || !out_drive || !out_turn) return 0;
@@ -271,6 +323,7 @@ static uint8_t lora_parse_compact_drive(const char *payload, int8_t *out_drive, 
     return 1;
 }
 
+// Parse the sequenced joystick packet "J:<seq>,<drive>,<turn>".
 static uint8_t lora_parse_compact_manual_packet(const char *payload, uint32_t *out_seq, int8_t *out_drive, int8_t *out_turn)
 {
     if (!payload || !out_seq || !out_drive || !out_turn) return 0;
@@ -297,6 +350,10 @@ static uint8_t lora_parse_compact_manual_packet(const char *payload, uint32_t *o
     return 1;
 }
 
+// Accept a J: sequence number if it is higher than the last one, or lower
+// by more than 1,000,000 (treated as a counter wrap). A sender that restarts
+// its counter at a small number is ignored until it passes the old value;
+// LoRA_Init() clears the stored sequence.
 static uint8_t lora_manual_seq_is_newer(uint32_t next_seq)
 {
     if (!lora_state.manual_seq_valid) {
@@ -311,10 +368,18 @@ static uint8_t lora_manual_seq_is_newer(uint32_t next_seq)
     return (uint32_t)(lora_state.manual_seq - next_seq) > 1000000u;
 }
 
+// Waypoint staging buffer filled by WP: lines and handed to the state machine
+// by WPLOAD:<n>. Each WP: line is also appended to mission.c's current
+// mission via Mission_AddWaypoint(), so both copies are kept.
 static Waypoint_t s_lora_wp_buf[MAX_WAYPOINTS];
 static uint8_t s_lora_wp_count = 0;
 extern RobotSM_t g_sm;
 
+// Match a state command (case-insensitive, trimmed, optional "CMD:" prefix,
+// anything after a comma ignored). Returns 1 and sets *out_state for
+// A/AUTO, M/MANUAL, P/PAUSE, E/ESTOP; returns 2 for X/RESET (ESTOP reset);
+// 0 if not a state command. Note *out_state may point at the shared
+// pending_state_request field.
 static uint8_t lora_parse_state_request(const char *cmd, uint8_t *out_state)
 {
     if (!cmd || !out_state) return 0;
@@ -380,6 +445,12 @@ static uint8_t lora_parse_state_request(const char *cmd, uint8_t *out_state)
     return 0;
 }
 
+// Match a manual or spreader-test command (case-insensitive, trimmed,
+// optional "CMD:" prefix). Joystick forms (DRIVE/JOY long form, J:, D:, and a
+// loose JSON form) store drive/turn in lora_state.manual_*_pct. TEST SALT
+// and TEST BRINE reuse those same fields: salt % goes in manual_drive_pct
+// and brine % in manual_turn_pct. Returns 1 and sets *out_cmd on a match.
+// A J: packet that is not newer than the last one returns 0 (ignored).
 static uint8_t lora_parse_manual_request(const char *cmd, LoRA_ManualCommand_t *out_cmd)
 {
     if (!cmd || !out_cmd) return 0;
@@ -587,6 +658,15 @@ static uint8_t lora_parse_manual_request(const char *cmd, LoRA_ManualCommand_t *
     return 0;
 }
 
+// Second, fuller command parser: everything lora_process_rx_byte() handles
+// plus DEMOON/DEMOOFF, WPB: batches and the WC/W/WB/WL aliases.
+// NOTE: only reachable through LoRA_InjectCommandText(), which nothing
+// calls in this firmware; radio lines go through lora_process_rx_byte().
+//
+// A WPB: batch writes each point to the staging buffer and to mission.c as
+// it parses; if a later point in the line is malformed, the earlier ones stay
+// staged but no ACK is sent and the staged count is not updated.
+// Returns 1 if the command was recognised, else counts it as invalid.
 static uint8_t lora_accept_command_text(const char *cmd)
 {
     if (!cmd || !cmd[0]) return 0;
@@ -810,6 +890,9 @@ static uint8_t lora_accept_command_text(const char *cmd)
     return 0;
 }
 
+// Blocking send of an already-formatted frame (up to 20 ms). On success
+// records it as the last TX payload and updates TX counters/time; on failure
+// bumps tx_fail_streak. tag is only used in verbose logs.
 static void lora_uart5_send(const char *msg, const char *tag)
 {
     if (!lora_state.huart || !msg) return;
@@ -847,6 +930,8 @@ static void lora_uart5_send(const char *msg, const char *tag)
 #endif
 }
 
+// If msg starts with "S:<digits>:", return a pointer to the payload after it
+// and report the sequence number; otherwise return msg unchanged.
 static const char* lora_unwrap_stream_frame(char *msg, uint32_t *out_seq, uint8_t *out_has_seq)
 {
     if (out_has_seq) *out_has_seq = 0;
@@ -874,6 +959,9 @@ static const char* lora_unwrap_stream_frame(char *msg, uint32_t *out_seq, uint8_
     return endptr + 1;
 }
 
+// Feed one command line as if it came from the radio, through the fuller
+// lora_accept_command_text() parser. Updates RX counters and the last raw
+// frame. Not called anywhere in the current firmware.
 uint8_t LoRA_InjectCommandText(const char *text)
 {
     if (!text) return 0;
@@ -956,6 +1044,11 @@ void LoRA_Init(UART_HandleTypeDef *huart5)
 }
 
 // Parse one UART5 byte in main-loop context.
+// Builds a line in rx_buffer (and a copy of every byte in raw_buffer for the
+// console monitor). On CR/LF: unwraps the stream header, joins M:/E: chunks
+// (a sequence gap drops a half-built chunked message), then tries, in order,
+// state command, RESET, manual/test command, WPCLEAR, WP:, WPLOAD:. Matches
+// set pending flags and send an ACK; anything else bumps the invalid count.
 static void lora_process_rx_byte(uint8_t byte)
 {
     if (!lora_state.huart) return;
@@ -1195,7 +1288,8 @@ static void lora_process_rx_byte(uint8_t byte)
     }
 }
 
-// ISR entrypoint: enqueue bytes only.
+// ISR entrypoint: enqueue bytes only. Called from HAL_UART_RxCpltCallback
+// in main.c for UART5.
 void LoRA_RxByte(uint8_t byte)
 {
     if (!lora_state.huart) return;
@@ -1206,6 +1300,8 @@ void LoRA_RxByte(uint8_t byte)
     }
 }
 
+// Drain the ISR ring through the line parser. max_bytes = 0 means drain
+// everything; main.c calls it with 0 every loop.
 void LoRA_ProcessRxQueue(uint16_t max_bytes)
 {
     uint16_t processed = 0;
@@ -1221,6 +1317,10 @@ void LoRA_ProcessRxQueue(uint16_t max_bytes)
 }
 
 // Periodic update (call from main loop)
+// Drops a half-received line after LORA_COMMAND_TIMEOUT_MS of silence and
+// updates SENSOR_LORA health: any RX or TX within 45 s counts as fresh.
+// Because outgoing telemetry counts as activity, the link can show OK even
+// when nothing has been received from the base station.
 void LoRA_Tick(uint32_t now_ms)
 {
     // Optional: Check for timeout on incomplete messages
@@ -1268,7 +1368,9 @@ void LoRA_Tick(uint32_t now_ms)
     }
 }
 
-// Send state diagnostics to base station (JSON format)
+// Send state frame to base station (tagged ASCII, not JSON):
+//   S:<STATE>,<lat>,<lon>,0.0,<speed>,0,0.0,0
+// Used as the heartbeat while the console test mode is active.
 void LoRA_SendState(uint8_t state, float gps_lat, float gps_lon,
                     int motor_m1, int motor_m2)
 {
@@ -1283,7 +1385,9 @@ void LoRA_SendState(uint8_t state, float gps_lat, float gps_lon,
     lora_uart5_send(msg, "state");
 }
 
-// Send comprehensive telemetry to base station (JSON format)
+// Send compact MANUAL-mode telemetry (tagged ASCII, not JSON):
+//   M:<yaw_deg>,<m1_pct>,<m2_pct>,<imu_ok>,<gps_ok>,<lora_ok>,<degraded>
+// Proximity arguments are accepted but not sent.
 void LoRA_SendManualTelemetry(int motor_m1, int motor_m2,
                                float yaw_deg,
                                uint16_t prox_left_cm, uint16_t prox_right_cm)
@@ -1307,7 +1411,10 @@ void LoRA_SendManualTelemetry(int motor_m1, int motor_m2,
     lora_uart5_send(msg, "manual");
 }
 
-// Send comprehensive telemetry to base station (JSON format)
+// Send full telemetry to base station (tagged ASCII, not JSON):
+//   T:<STATE>,<lat>,<lon>,<yaw_deg>,<speed>,<fix>,<hdop>,<sats>,<m1_pct>,<m2_pct>,<salt_pct>,<brine_pct>
+// speed is |(m1+m2)/2| / 100, a rough 0..1 drive level, not a measured speed.
+// Pitch, temperature and proximity arguments are accepted but not sent.
 void LoRA_SendTelemetry(uint8_t state, float gps_lat, float gps_lon, uint8_t gps_has_fix,
                         uint8_t gps_num_sat, float gps_hdop,
                         int motor_m1, int motor_m2, float yaw_deg, float pitch_deg,
@@ -1331,7 +1438,9 @@ void LoRA_SendTelemetry(uint8_t state, float gps_lat, float gps_lon, uint8_t gps
     lora_uart5_send(msg, "telemetry");
 }
 
-// Send fault information to base station (JSON format)
+// Send fault frame to base station (tagged ASCII, not JSON):
+//   F:<FAULT_NAME>,<ACTION_NAME>
+// Note: nothing in the current firmware calls this function.
 void LoRA_SendFault(uint8_t fault_code, uint8_t action)
 {
     if (!lora_state.huart) return;
@@ -1364,7 +1473,9 @@ void LoRA_SendFault(uint8_t fault_code, uint8_t action)
     lora_uart5_send(msg, "fault");
 }
 
-// Parse and execute incoming command
+// Return (and clear) a pending state request parsed from the radio.
+// Returns 1 and fills *out_state if one is waiting. It does not execute it;
+// main.c passes it to RobotSM_Request().
 uint8_t LoRA_GetPendingCommand(uint8_t *out_state)
 {
     if (!out_state) return 0;
@@ -1379,6 +1490,7 @@ uint8_t LoRA_GetPendingCommand(uint8_t *out_state)
     return 0;
 }
 
+// Return (and clear) a pending RESET/X request.
 uint8_t LoRA_GetPendingResetRequest(void)
 {
     if (lora_state.pending_reset_request)
@@ -1390,6 +1502,8 @@ uint8_t LoRA_GetPendingResetRequest(void)
     return 0;
 }
 
+// Return (and clear) a pending manual/test command. Drive/turn values for
+// joystick commands are read separately with LoRA_GetManual*Pct().
 uint8_t LoRA_GetPendingManualCommand(LoRA_ManualCommand_t *out_cmd)
 {
     if (!out_cmd) return 0;
@@ -1404,11 +1518,13 @@ uint8_t LoRA_GetPendingManualCommand(LoRA_ManualCommand_t *out_cmd)
     return 0;
 }
 
+// Current demo flag as last set by DEMOON/DEMOOFF (see header note).
 uint8_t LoRA_IsDemoModeEnabled(void)
 {
     return lora_state.demo_mode_enabled;
 }
 
+// Return (and clear) a demo-mode change; main.c copies it to g_demo_mode_active.
 uint8_t LoRA_GetPendingDemoModeChange(uint8_t *out_enabled)
 {
     if (!out_enabled) return 0;
@@ -1423,11 +1539,13 @@ uint8_t LoRA_GetPendingDemoModeChange(uint8_t *out_enabled)
     return 0;
 }
 
+// Last joystick drive %, or salt % after TEST SALT (shared field).
 int LoRA_GetManualDrivePct(void)
 {
     return (int)lora_state.manual_drive_pct;
 }
 
+// Last joystick turn %, or brine % after TEST BRINE (shared field).
 int LoRA_GetManualTurnPct(void)
 {
     return (int)lora_state.manual_turn_pct;
@@ -1439,22 +1557,28 @@ const char* LoRA_GetLastCommand(void)
     return lora_state.last_command;
 }
 
+// Last complete line exactly as received (before unwrapping). main.c also
+// re-parses it as a JSON {"cmd": ...} fallback when no command matched.
 const char* LoRA_GetLastRawFrame(void)
 {
     return lora_state.last_raw_frame;
 }
 
+// Number of complete lines received; used to spot a new raw frame.
 uint32_t LoRA_GetRawFrameCount(void)
 {
     return lora_state.raw_frame_count;
 }
 
+// Last frame sent successfully (for the console).
 const char* LoRA_GetLastTxPayload(void)
 {
     return lora_state.last_tx_payload;
 }
 
 // Send raw test string over LoRa UART
+// Also used for every ACK. Appends CRLF unless the text already ends in
+// '\n', truncates to 189 characters, and blocks up to 20 ms.
 void LoRA_SendRaw(const char *text)
 {
     if (!lora_state.huart || !text || text[0] == '\0') return;
@@ -1497,11 +1621,14 @@ void LoRA_SendRaw(const char *text)
     }
 }
 
+// Enable/disable [LORA] debug printing on the console.
 void LoRA_SetVerbose(uint8_t enable)
 {
     s_lora_verbose = enable ? 1u : 0u;
 }
 
+// Link statistics for the console and health checks. Times are HAL_GetTick()
+// ms (0 = never); counters only go up and are reset by LoRA_Init().
 uint32_t LoRA_GetLastTxMs(void)
 {
     return lora_state.last_tx_ms;
